@@ -342,7 +342,7 @@ function pushToCharts(frame) {
   });
 }
 
-/** Trim every chart to MAX_POINTS, and render unless the page is hidden. */
+/** Trim every chart to MAX_POINTS, and render. */
 function trimAndRenderAll() {
   Object.values(chartInstances).forEach(chart => {
     const excess = chart.data.labels.length - MAX_POINTS;
@@ -350,10 +350,9 @@ function trimAndRenderAll() {
       chart.data.labels.splice(0, excess);
       chart.data.datasets.forEach(ds => ds.data.splice(0, excess));
     }
-    if (!document.hidden) chart.update("none");
+    chart.update("none");
   });
 }
-document.addEventListener("visibilitychange", trimAndRenderAll);
 
 /** Handle a single live reading: update tiles + chart, then render. */
 function applyFrame(frame) {
@@ -389,31 +388,35 @@ const statusText = document.getElementById("status-text");
 const SILENCE_TIMEOUT_MS = 15000;
 const RECONNECT_DELAY_MS = 3000;
 
-function connect() {
-  const ws = new WebSocket(`ws://${location.host}/ws`);
-  let silenceTimer;
+let ws = null;
+let timer;   // detects silence while connected, and delays reconnection otherwise
 
-  const restartSilenceTimer = () => {
-    clearTimeout(silenceTimer);
-    silenceTimer = setTimeout(reconnect, SILENCE_TIMEOUT_MS);
-  };
-
-  const reconnect = () => {
-    clearTimeout(silenceTimer);
-    ws.onopen = ws.onmessage = ws.onclose = null;
+function disconnect(status) {
+  clearTimeout(timer);
+  if (ws) {
+    ws.onmessage = ws.onclose = null;
     ws.close();
-    dot.classList.remove("live");
-    statusText.textContent = "Reconnecting…";
-    setTimeout(connect, RECONNECT_DELAY_MS);
-  };
+    ws = null;
+  }
+  dot.classList.remove("live");
+  statusText.textContent = status;
+}
 
-  ws.onopen = () => {
-    dot.classList.add("live");
-    statusText.textContent = "Live";
-  };
+function reconnect() {
+  disconnect("Reconnecting…");
+  timer = setTimeout(connect, RECONNECT_DELAY_MS);
+}
+
+function connect() {
+  disconnect("Connecting…");
+  ws = new WebSocket(`ws://${location.host}/ws`);
 
   ws.onmessage = evt => {
-    restartSilenceTimer();
+    clearTimeout(timer);
+    timer = setTimeout(reconnect, SILENCE_TIMEOUT_MS);
+    dot.classList.add("live");
+    statusText.textContent = "Live";
+
     const msg = JSON.parse(evt.data);
     if (msg.type === "history") {
       applyHistory(msg.data);
@@ -423,10 +426,20 @@ function connect() {
   };
 
   ws.onclose = reconnect;
-  restartSilenceTimer();
+  timer = setTimeout(reconnect, SILENCE_TIMEOUT_MS);
 }
 
-connect();
+// Save the monitor's battery: no streaming to a page that nobody is looking at.
+// The history sent on connection fills the gap.
+function onVisibilityChange() {
+  if (document.hidden) {
+    disconnect("Paused");
+  } else {
+    connect();
+  }
+}
+document.addEventListener("visibilitychange", onVisibilityChange);
+onVisibilityChange();
 </script>
 </body>
 </html>

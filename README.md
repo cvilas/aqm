@@ -129,7 +129,7 @@ flowchart TD
 
     subgraph PI["Raspberry Pi Zero 2 W"]
         subgraph LOOP["asyncio event loop"]
-            PL["pressure_loop\n1 / 15 min"]
+            PL["pressure_loop\nhourly"]
             SL["sensor_loop\n1 Hz"]
             PL ~~~ SL
         end
