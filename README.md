@@ -3,8 +3,8 @@
 ## Brief
 
 A _utility_ project to monitor domestic/indoor air quality. The device functions as a web server. 
-Builtin battery offers portability. Software was entirely vibe-coded over a weekend, but the code 
-is minimal and readable.
+Builtin battery offers portability. Software is a single small C++26 program with no library 
+dependencies, designed to use little power: it sleeps unless a sample is due or a client needs attention.
 
 **Hardware assembly** <br>
 ![Hardware assemnly](./docs/hw.jpg)
@@ -24,43 +24,64 @@ is minimal and readable.
 
 ```
 src/
-  main.py        – async entry point; orchestrates all loops
-  sensor.py      – SEN66 Python I²C driver (smbus2)
-  ups.py         – UPS HAT INA219 driver (smbus2)
-  simulator.py   – Simulated SEN66, for development without hardware
-  pressure.py    – Open-Meteo client for ambient pressure (CO₂ compensation)
-  web/
-    server.py    – aiohttp HTTP + WebSocket server
-    static/
-      index.html – Chart.js real-time dashboard
-tests/           – Unit tests
-third_party/
-  sen66/         – Reference C driver (used for protocol spec)
+  main.cpp             – entry point and event loop
+  frame.h              – the data model, and its conversion to JSON by reflection
+  sampler.h            – keeps the sensor running; recovers it from failure
+  sen66.h/cpp          – SEN66 driver
+  ups.h/cpp            – UPS HAT INA219 driver
+  i2c.h/cpp            – Linux I²C device
+  pressure.h/cpp       – Open-Meteo client for ambient pressure (CO₂ compensation)
+  web_server.h/cpp     – HTTP server; streams readings as server-sent events
+  simulated_sensor.h   – stand-in for the SEN66, for development without hardware
+  unique_fd.h          – RAII file descriptor
+  index.html           – Chart.js real-time dashboard, embedded in the program
+tests/                 – unit tests
 ```
 
-## Setup (Raspberry Pi)
+## Build
+
+Requires GCC 16 (C++26 reflection and contracts) and CMake 4.3. See
+[installing toolchains on Pi OS](https://github.com/cvilas/grape/blob/main/modules/rpi/docs/toolchains.md).
+The `curl` program is needed at runtime, only for pressure compensation.
+
+The C++ runtime library is linked statically, so its static version must be installed:
 
 ```bash
-# System packages
-sudo apt update
-sudo apt install python3-pip python3-smbus
+# Fedora
+sudo dnf install libstdc++-static
 
-# Enable I²C
+# Debian-based (usually not needed)
+sudo apt install libstdc++-16-dev
+```
+
+Build and run the tests:
+
+```bash
+cmake -B build
+cmake --build build
+ctest --test-dir build
+```
+
+Compiling needs about 300 MB of memory per job. On the Pi, build with `-j1`.
+
+## Run
+
+```bash
+# Enable I²C, once
 sudo raspi-config  # Interfacing → I2C → Yes
 sudo reboot
 
-# Python packages (using uv – recommended)
-uv venv .venv && source .venv/bin/activate
-uv pip install -r requirements.txt
-
 # Run with CO₂ pressure compensation (recommended)
-python3 -m src.main --lat 51.5074 --lon -0.1278
+./build/aqm --lat 51.5074 --lon -0.1278
 
 # Run without pressure compensation (sensor defaults to 1013 hPa)
-python3 -m src.main
+./build/aqm
+
+# Run without hardware, using simulated sensor data
+./build/aqm --simulate
 ```
 
-Open `http://<pi-address>:8080` in a web browser.
+Open `http://<pi-address>:8080` in a web browser. For raw data, `curl -N http://<pi-address>:8080/events`.
 
 ## Run as a systemd service (auto-start on boot)
 
@@ -107,59 +128,18 @@ If the dashboard is unreachable, check whether the Pi itself responds to `ping`.
 - **It does**: see `journalctl -u aqm`. The application restarts the sensor if it goes
   silent, and systemd restarts the application if it exits or hangs.
 
-## Dev / desktop simulation
-
-On a machine without hardware, use `--simulate` for **simulated sensor data**.
-The web dashboard and WebSocket stream work identically.
-
-```bash
-uv venv .venv && source .venv/bin/activate
-uv pip install -r requirements.txt
-python3 -m src.main --simulate --lat 51.5074 --lon -0.1278
-
-# Unit tests
-python3 -m unittest
-```
-
 ## Architecture
 
 ```mermaid
-flowchart TD
-    USER(["👤 User\nbrowser"])
-
-    subgraph PI["Raspberry Pi Zero 2 W"]
-        subgraph LOOP["asyncio event loop"]
-            PL["pressure_loop\nhourly"]
-            SL["sensor_loop\n1 Hz"]
-            PL ~~~ SL
-        end
-
-        WEB["Web server\naiohttp · port 8080\nGET /  ·  GET /ws  ·  GET /history"]
-        HIST[("Reading history\n1-hour rolling buffer\n3 600 frames @ 1 Hz")]
-
-        SEN["SEN66  ·  I²C 0x6B\nCO₂ · PM1/2.5/4/10 · VOC · NOx · T · RH"]
-        UPS["UPS HAT / INA219  ·  I²C 0x43\nvoltage · current · SoC"]
+flowchart LR
+    SEN["SEN66 · I²C 0x6B"] -->|"1 Hz"| LOOP
+    UPS["UPS HAT / INA219 · I²C 0x43"] -->|"every 10 s"| LOOP
+    OM(["Open-Meteo · HTTPS"]) -->|"surface pressure, hourly, via curl"| LOOP
+    subgraph AQM["aqm (single thread)"]
+        LOOP["event loop"] -->|"frame"| WEB["web server · port 8080<br>GET / · GET /events"]
+        WEB --- HIST[("1 hour history<br>32 bytes/frame")]
     end
-
-    OM(["Open-Meteo\nHTTPS · no auth"])
-
-    %% hardware under the loops that own them
-    SL --> SEN
-    SL --> UPS
-
-    %% sensor loop feeds the web layer
-    SL -->|"JSON frame"| WEB
-    SL -->|"append"| HIST
-    WEB -->|"backlog on connect"| HIST
-
-    %% pressure loop
-    PL -->|"GET surface_pressure"| OM
-    OM -->|"hPa"| PL
-    PL -->|"ambient pressure"| SL
-    SL -->|"set_ambient_pressure"| SEN
-
-    %% user
-    USER -->|"HTTP / WebSocket"| WEB
+    WEB -->|"server-sent events"| USER(["browser"])
 ```
 
 ### Severity colour bands
