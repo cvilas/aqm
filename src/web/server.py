@@ -1,121 +1,97 @@
 """
-aiohttp web server.
+Web server for the dashboard.
 
-Serves:
-  GET /           → index.html dashboard
-  GET /ws         → WebSocket: pushes JSON frames every second
-  GET /history    → JSON: last MAX_HISTORY readings
+  GET /         index.html
+  GET /history  JSON array of up to HISTORY_LENGTH frames, oldest first
+  GET /ws       WebSocket. Sends {"type": "history", "data": [frame, ...]} once,
+                then {"type": "reading", "data": frame} for every new frame
 
-Each JSON frame has:
-  {
-    "ts":          ISO-8601 timestamp,
-    "co2":         int | null,
-    "pm1_0":       float | null,
-    "pm2_5":       float | null,
-    "pm4_0":       float | null,
-    "pm10_0":      float | null,
-    "humidity":    float | null,
-    "temperature": float | null,
-    "voc_index":   float | null,
-    "nox_index":   float | null,
-    "ups":         { "bus_voltage_v", "current_ma", "percent" } | null,
-  }
+See Monitor.poll() in main.py for the contents of a frame.
+
+Clients come and go without notice (sleeping phones, WiFi dropouts), so each has
+its own queue and sender task. push() never waits for a client, and a heartbeat
+disconnects those that stop responding.
 """
-
-from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import os
 from collections import deque
-from typing import Any, Deque, Optional, Set
+from pathlib import Path
 
-from aiohttp import web, WSMsgType
+from aiohttp import web
 
 logger = logging.getLogger(__name__)
 
-MAX_HISTORY = 3600  # 1 hour at 1 reading/second
+HISTORY_LENGTH = 3600  # 1 hour at 1 Hz
 
-_STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+_INDEX_HTML = Path(__file__).parent / "static" / "index.html"
+_HEARTBEAT_S = 30
+_CLIENT_QUEUE_LENGTH = 60  # frames a slow client may lag before it misses some
+_SHUTDOWN_TIMEOUT_S = 2
 
 
-class AQMWebServer:
+class WebServer:
     def __init__(self) -> None:
-        self._app = web.Application()
-        self._history: Deque[dict] = deque(maxlen=MAX_HISTORY)
-        self._clients: Set[web.WebSocketResponse] = set()
-        self._setup_routes()
+        # Frames are kept serialised: smaller than dicts, and cheap to send as a backlog
+        self._history: deque[str] = deque(maxlen=HISTORY_LENGTH)
+        self._clients: set[asyncio.Queue[str]] = set()
+        app = web.Application()
+        app.router.add_get("/", self._handle_index)
+        app.router.add_get("/history", self._handle_history)
+        app.router.add_get("/ws", self._handle_ws)
+        self._runner = web.AppRunner(app, shutdown_timeout=_SHUTDOWN_TIMEOUT_S)
 
-    # ------------------------------------------------------------------
-    # Routing
-    # ------------------------------------------------------------------
-    def _setup_routes(self) -> None:
-        self._app.router.add_get("/", self._handle_index)
-        self._app.router.add_get("/ws", self._handle_ws)
-        self._app.router.add_get("/history", self._handle_history)
-
-    # ------------------------------------------------------------------
-    # Route handlers
-    # ------------------------------------------------------------------
-    async def _handle_index(self, request: web.Request) -> web.Response:
-        index_path = os.path.join(_STATIC_DIR, "index.html")
-        with open(index_path, "r", encoding="utf-8") as fh:
-            content = fh.read()
-        return web.Response(content_type="text/html", text=content)
-
-    async def _handle_history(self, request: web.Request) -> web.Response:
-        return web.Response(
-            content_type="application/json",
-            text=json.dumps(list(self._history)),
-        )
-
-    async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        self._clients.add(ws)
-        logger.info("WebSocket client connected (total: %d)", len(self._clients))
-
-        # Send history backlog on connect so the chart populates immediately
-        if self._history:
-            await ws.send_str(json.dumps({"type": "history", "data": list(self._history)}))
-
-        try:
-            async for msg in ws:
-                if msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
-                    break
-        finally:
-            self._clients.discard(ws)
-            logger.info("WebSocket client disconnected (total: %d)", len(self._clients))
-
-        return ws
-
-    # ------------------------------------------------------------------
-    # Public: push a new frame to all connected clients
-    # ------------------------------------------------------------------
-    async def push(self, frame: dict) -> None:
-        self._history.append(frame)
-        if not self._clients:
-            return
-        text = json.dumps({"type": "reading", "data": frame})
-        dead: list[web.WebSocketResponse] = []
-        for ws in self._clients:
-            try:
-                await ws.send_str(text)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self._clients.discard(ws)
-
-    # ------------------------------------------------------------------
-    # Server lifecycle
-    # ------------------------------------------------------------------
-    async def start(self, host: str = "0.0.0.0", port: int = 8080) -> None:
-        self._runner = web.AppRunner(self._app)
+    async def start(self, host: str, port: int) -> None:
         await self._runner.setup()
-        site = web.TCPSite(self._runner, host, port)
-        await site.start()
-        logger.info("Web server started on http://%s:%d", host, port)
+        await web.TCPSite(self._runner, host, port).start()
+        logger.info("Serving on http://%s:%d", host, port)
 
     async def stop(self) -> None:
         await self._runner.cleanup()
+
+    def push(self, frame: dict) -> None:
+        """Record a frame and queue it for all connected clients."""
+        text = json.dumps(frame)
+        self._history.append(text)
+        for queue in self._clients:
+            if not queue.full():
+                queue.put_nowait(text)
+
+    def _history_json(self) -> str:
+        return f"[{','.join(self._history)}]"
+
+    async def _handle_index(self, _request: web.Request) -> web.FileResponse:
+        return web.FileResponse(_INDEX_HTML)
+
+    async def _handle_history(self, _request: web.Request) -> web.Response:
+        return web.json_response(text=self._history_json())
+
+    async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=_HEARTBEAT_S)
+        await ws.prepare(request)
+
+        # No await between these two, so that no frame is missed or sent twice
+        queue: asyncio.Queue[str] = asyncio.Queue(_CLIENT_QUEUE_LENGTH)
+        self._clients.add(queue)
+        sender = asyncio.create_task(self._send_frames(ws, queue, self._history_json()))
+        logger.info("Client connected (total: %d)", len(self._clients))
+        try:
+            async for _ in ws:  # ends when the client disconnects or misses a heartbeat
+                pass
+        finally:
+            sender.cancel()
+            self._clients.discard(queue)
+            logger.info("Client disconnected (total: %d)", len(self._clients))
+        return ws
+
+    @staticmethod
+    async def _send_frames(
+        ws: web.WebSocketResponse, queue: asyncio.Queue[str], history: str
+    ) -> None:
+        try:
+            await ws.send_str(f'{{"type":"history","data":{history}}}')
+            while True:
+                await ws.send_str(f'{{"type":"reading","data":{await queue.get()}}}')
+        except ConnectionError:
+            pass  # _handle_ws sees the disconnection and cleans up

@@ -9,7 +9,7 @@ is minimal and readable.
 **Hardware assembly** <br>
 ![Hardware assemnly](./docs/hw.jpg)
 
-**Web browser interface** (`http://<ip-address>::8080`)<br>
+**Web browser interface** (`http://<ip-address>:8080`)<br>
 ![Browser interface](./docs/screenshot.png)
 
 ## Components
@@ -17,7 +17,7 @@ is minimal and readable.
 | Component | Interface |
 |---|---|
 | Sensirion SEN66 (CO₂, PM, VOC, NOx, T, RH) [[info](https://sensirion.com/products/catalog/SEN66)] | I²C bus 1, addr 0x6B |
-| Waveshare UPS HAT (C) [[info](https://www.waveshare.com/wiki/UPS_HAT_(C))] | I²C bus 1, addr 0x40 |
+| Waveshare UPS HAT (C) [[info](https://www.waveshare.com/wiki/UPS_HAT_(C))] | I²C bus 1, addr 0x43 |
 | Raspberry Pi Zero 2 W [[info](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/)] | – |
 
 ## Software layout
@@ -27,11 +27,13 @@ src/
   main.py        – async entry point; orchestrates all loops
   sensor.py      – SEN66 Python I²C driver (smbus2)
   ups.py         – UPS HAT INA219 driver (smbus2)
+  simulator.py   – Simulated SEN66, for development without hardware
   pressure.py    – Open-Meteo client for ambient pressure (CO₂ compensation)
   web/
     server.py    – aiohttp HTTP + WebSocket server
     static/
       index.html – Chart.js real-time dashboard
+tests/           – Unit tests
 third_party/
   sen66/         – Reference C driver (used for protocol spec)
 ```
@@ -92,15 +94,31 @@ so the Open-Meteo pressure fetch has a working network connection on boot.
 > sudo systemctl enable NetworkManager-wait-online.service
 > ```
 
+## Troubleshooting
+
+If the dashboard is unreachable, check whether the Pi itself responds to `ping`.
+
+- **It does not**: WiFi power saving is a likely cause. Turn it off:
+  ```bash
+  sudo iw dev wlan0 set power_save off   # until the next reboot
+  # Permanently, if using NetworkManager:
+  sudo nmcli connection modify <connection-name> 802-11-wireless.powersave 2
+  ```
+- **It does**: see `journalctl -u aqm`. The application restarts the sensor if it goes
+  silent, and systemd restarts the application if it exits or hangs.
+
 ## Dev / desktop simulation
 
-On a machine without hardware the app falls back to **simulated sensor data**
-automatically. The web dashboard and WebSocket stream work identically.
+On a machine without hardware, use `--simulate` for **simulated sensor data**.
+The web dashboard and WebSocket stream work identically.
 
 ```bash
 uv venv .venv && source .venv/bin/activate
-uv pip install aiohttp
-python3 -m src.main --lat 51.5074 --lon -0.1278
+uv pip install -r requirements.txt
+python3 -m src.main --simulate --lat 51.5074 --lon -0.1278
+
+# Unit tests
+python3 -m unittest
 ```
 
 ## Architecture
@@ -137,7 +155,8 @@ flowchart TD
     %% pressure loop
     PL -->|"GET surface_pressure"| OM
     OM -->|"hPa"| PL
-    PL -->|"set_ambient_pressure"| SEN
+    PL -->|"ambient pressure"| SL
+    SL -->|"set_ambient_pressure"| SEN
 
     %% user
     USER -->|"HTTP / WebSocket"| WEB
