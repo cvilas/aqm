@@ -1,229 +1,115 @@
 """
-SEN66 air quality sensor driver via I2C.
+Blocking I2C driver for the Sensirion SEN66 air quality sensor.
 
-Implements the Sensirion I2C protocol (2-byte commands, CRC-8 per word) and
-exposes a simple async-friendly interface. All values are returned as floats
-with NaN for unavailable readings, matching the behaviour documented in the
-Sensirion datasheet and the reference C driver.
+Protocol: 16-bit commands, and 16-bit data words each followed by a CRC-8.
+Reference: docs/sen66/PS_DS_SEN6x.pdf and third_party/sen66/sen66_i2c.c
 
-I2C address: 0x6B
-CRC polynomial: 0x31, init: 0xFF
+Not thread-safe: a command and its response are separate bus transactions, so
+calls must not overlap. Methods raise OSError on bus errors, and read methods
+raise ValueError on a CRC mismatch.
 """
 
-from __future__ import annotations
-
-import math
 import struct
 import time
-from dataclasses import dataclass
-from typing import Optional
 
-try:
-    import smbus2
-    _HAS_SMBUS = True
-except ImportError:
-    _HAS_SMBUS = False
+from smbus2 import SMBus, i2c_msg
 
-# ---------------------------------------------------------------------------
-# I2C address
-# ---------------------------------------------------------------------------
-SEN66_ADDR = 0x6B
+_ADDRESS = 0x6B
 
-# ---------------------------------------------------------------------------
-# Command IDs (16-bit, sent MSB first)
-# ---------------------------------------------------------------------------
-_CMD_START_MEASUREMENT      = 0x0021
-_CMD_STOP_MEASUREMENT       = 0x0104
-_CMD_GET_DATA_READY         = 0x0202
-_CMD_READ_VALUES_INT        = 0x0300
-_CMD_SET_AMBIENT_PRESSURE   = 0x6720
-_CMD_DEVICE_RESET           = 0xD304
+_CMD_START_MEASUREMENT = 0x0021
+_CMD_STOP_MEASUREMENT = 0x0104
+_CMD_GET_DATA_READY = 0x0202
+_CMD_READ_VALUES = 0x0300
+_CMD_SET_AMBIENT_PRESSURE = 0x6720
+_CMD_DEVICE_RESET = 0xD304
 
-# ---------------------------------------------------------------------------
-# CRC helpers (Sensirion CRC-8, poly=0x31, init=0xFF)
-# ---------------------------------------------------------------------------
-_CRC_POLY = 0x31
-_CRC_INIT = 0xFF
+_COMMAND_DELAY_S = 0.02
+_RESET_DELAY_S = 1.2
+_START_DELAY_S = 1.1  # first data is ready after this
+
+_PRESSURE_RANGE_HPA = (700, 1200)
+
+# Measured values in wire order: name, scale divisor, 'value unavailable' marker
+_FIELDS = (
+    ("pm1_0", 10, 0xFFFF),  # ug/m3
+    ("pm2_5", 10, 0xFFFF),  # ug/m3
+    ("pm4_0", 10, 0xFFFF),  # ug/m3
+    ("pm10_0", 10, 0xFFFF),  # ug/m3
+    ("humidity", 100, 0x7FFF),  # %RH
+    ("temperature", 200, 0x7FFF),  # deg C
+    ("voc_index", 10, 0x7FFF),
+    ("nox_index", 10, 0x7FFF),
+    ("co2", 1, 0xFFFF),  # ppm
+)
+_WIRE_FORMAT = ">4H4hH"
 
 
 def _crc8(data: bytes) -> int:
-    crc = _CRC_INIT
+    """CRC-8 with polynomial 0x31 and initial value 0xFF."""
+    crc = 0xFF
     for byte in data:
         crc ^= byte
         for _ in range(8):
-            crc = ((crc << 1) ^ _CRC_POLY) & 0xFF if (crc & 0x80) else (crc << 1) & 0xFF
+            crc = (crc << 1) ^ (0x31 if crc & 0x80 else 0)
+            crc &= 0xFF
     return crc
 
 
-def _check_crc(data: bytes, expected: int) -> bool:
-    return _crc8(data) == expected
-
-
-def _parse_words(raw: bytes) -> list[int]:
-    """Strip CRC bytes and return list of 16-bit raw words.
-
-    Each word is 2 data bytes + 1 CRC byte; raises ValueError on bad CRC.
-    """
-    words: list[int] = []
+def _strip_crc(raw: bytes) -> bytes:
+    """Verify and remove the CRC that follows every 2 data bytes."""
+    data = bytearray()
     for i in range(0, len(raw), 3):
-        msb, lsb, crc = raw[i], raw[i + 1], raw[i + 2]
-        if not _check_crc(bytes([msb, lsb]), crc):
-            raise ValueError(f"CRC error at word {i // 3}")
-        words.append((msb << 8) | lsb)
-    return words
+        word = raw[i : i + 2]
+        if _crc8(word) != raw[i + 2]:
+            raise ValueError(f"SEN66 CRC mismatch in word {i // 3}")
+        data += word
+    return bytes(data)
 
 
-def _uint16_to_signed(val: int) -> int:
-    return val if val < 0x8000 else val - 0x10000
+def _decode(data: bytes) -> dict[str, float | None]:
+    """Convert measured values from wire format. Unavailable values are None."""
+    return {
+        name: None if raw == unavailable else raw if divisor == 1 else round(raw / divisor, 2)
+        for (name, divisor, unavailable), raw in zip(
+            _FIELDS, struct.unpack(_WIRE_FORMAT, data), strict=True
+        )
+    }
 
 
-# ---------------------------------------------------------------------------
-# Dataclass for a single reading
-# ---------------------------------------------------------------------------
-@dataclass
-class AQReading:
-    pm1_0:   float   # μg/m³
-    pm2_5:   float   # μg/m³
-    pm4_0:   float   # μg/m³
-    pm10_0:  float   # μg/m³
-    humidity:    float   # %RH
-    temperature: float   # °C
-    voc_index:   float   # dimensionless index
-    nox_index:   float   # dimensionless index
-    co2:         int     # ppm (0xFFFF → None)
-
-    def to_dict(self) -> dict:
-        def _fmt(v: float) -> Optional[float]:
-            return None if math.isnan(v) else round(v, 2)
-
-        return {
-            "pm1_0":       _fmt(self.pm1_0),
-            "pm2_5":       _fmt(self.pm2_5),
-            "pm4_0":       _fmt(self.pm4_0),
-            "pm10_0":      _fmt(self.pm10_0),
-            "humidity":    _fmt(self.humidity),
-            "temperature": _fmt(self.temperature),
-            "voc_index":   _fmt(self.voc_index),
-            "nox_index":   _fmt(self.nox_index),
-            "co2":         None if self.co2 == 0xFFFF else self.co2,
-        }
-
-
-# ---------------------------------------------------------------------------
-# Sensor driver
-# ---------------------------------------------------------------------------
 class SEN66:
-    """Blocking driver for SEN66 over I2C using smbus2.
-
-    For the PoC this is called from a thread-pool executor so that it does not
-    block the asyncio event loop.
-    """
-
     def __init__(self, bus: int = 1) -> None:
-        if not _HAS_SMBUS:
-            raise RuntimeError("smbus2 is not installed")
-        self._bus = smbus2.SMBus(bus)
-        self._started = False
+        self._bus = SMBus(bus)
 
-    # ------------------------------------------------------------------
-    # Low-level I2C helpers
-    # ------------------------------------------------------------------
-
-    def _write_cmd(self, cmd: int) -> None:
-        data = [(cmd >> 8) & 0xFF, cmd & 0xFF]
-        msg = smbus2.i2c_msg.write(SEN66_ADDR, data)
-        self._bus.i2c_rdwr(msg)
-
-    def _read_bytes(self, n_bytes: int) -> bytes:
-        msg = smbus2.i2c_msg.read(SEN66_ADDR, n_bytes)
-        self._bus.i2c_rdwr(msg)
-        return bytes(msg)
-
-    def _cmd_and_read(self, cmd: int, n_words: int, delay_ms: int = 20) -> list[int]:
-        """Send command, wait delay_ms, then read n_words (each word has CRC)."""
-        self._write_cmd(cmd)
-        time.sleep(delay_ms / 1000.0)
-        raw = self._read_bytes(n_words * 3)
-        return _parse_words(raw)
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
-    def reset(self) -> None:
-        self._write_cmd(_CMD_DEVICE_RESET)
-        time.sleep(1.2)
-        self._started = False
-
-    def start_measurement(self) -> None:
-        self._write_cmd(_CMD_START_MEASUREMENT)
-        time.sleep(1.1)
-        self._started = True
-
-    def stop_measurement(self) -> None:
-        self._write_cmd(_CMD_STOP_MEASUREMENT)
-        time.sleep(0.05)
-        self._started = False
-
-    def set_ambient_pressure(self, pressure_hpa: int) -> None:
-        """Feed the current ambient pressure (hPa) into the CO₂ compensation.
-
-        Valid range: 700–1200 hPa (datasheet §4.8.36).
-        Call this whenever a fresh barometric reading is available;
-        the sensor applies the correction to subsequent CO₂ readings.
-        """
-        pressure_hpa = max(700, min(1200, int(pressure_hpa)))
-        # Command word (2 bytes) + uint16 value (2 bytes) + CRC (1 byte) = 5 bytes
-        cmd_hi = (_CMD_SET_AMBIENT_PRESSURE >> 8) & 0xFF
-        cmd_lo = _CMD_SET_AMBIENT_PRESSURE & 0xFF
-        val_hi = (pressure_hpa >> 8) & 0xFF
-        val_lo = pressure_hpa & 0xFF
-        crc = _crc8(bytes([val_hi, val_lo]))
-        msg = smbus2.i2c_msg.write(SEN66_ADDR, [cmd_hi, cmd_lo, val_hi, val_lo, crc])
-        self._bus.i2c_rdwr(msg)
-        time.sleep(0.02)  # 20 ms per datasheet
+    def start(self) -> None:
+        """Reset the sensor and start measuring. Clears the ambient pressure setting."""
+        self._write(_CMD_DEVICE_RESET, delay_s=_RESET_DELAY_S)
+        self._write(_CMD_START_MEASUREMENT, delay_s=_START_DELAY_S)
 
     def is_data_ready(self) -> bool:
-        words = self._cmd_and_read(_CMD_GET_DATA_READY, n_words=1, delay_ms=20)
-        # word[0]: upper byte padding, lower byte is ready flag
-        return bool(words[0] & 0x01)
+        return bool(self._query(_CMD_GET_DATA_READY, n_words=1)[1])
 
-    def read(self) -> AQReading:
-        """Read measured values. The sensor must be in measurement mode."""
-        # Response: 9 words × (2 data bytes + 1 CRC) = 27 bytes
-        words = self._cmd_and_read(_CMD_READ_VALUES_INT, n_words=9, delay_ms=20)
+    def read(self) -> dict[str, float | None]:
+        """Return the latest measurement, keyed by the names in _FIELDS."""
+        return _decode(self._query(_CMD_READ_VALUES, n_words=len(_FIELDS)))
 
-        pm1_0_raw   = words[0]
-        pm2_5_raw   = words[1]
-        pm4_0_raw   = words[2]
-        pm10_0_raw  = words[3]
-        hum_raw     = _uint16_to_signed(words[4])
-        temp_raw    = _uint16_to_signed(words[5])
-        voc_raw     = _uint16_to_signed(words[6])
-        nox_raw     = _uint16_to_signed(words[7])
-        co2_raw     = words[8]
-
-        def _u16_to_float(v: int) -> float:
-            return math.nan if v == 0xFFFF else v / 10.0
-
-        def _s16_to_float(v: int) -> float:
-            return math.nan if v == 0x7FFF else v / 10.0
-
-        return AQReading(
-            pm1_0=_u16_to_float(pm1_0_raw),
-            pm2_5=_u16_to_float(pm2_5_raw),
-            pm4_0=_u16_to_float(pm4_0_raw),
-            pm10_0=_u16_to_float(pm10_0_raw),
-            humidity=math.nan if hum_raw == 0x7FFF else hum_raw / 100.0,
-            temperature=math.nan if temp_raw == 0x7FFF else temp_raw / 200.0,
-            voc_index=_s16_to_float(voc_raw),
-            nox_index=_s16_to_float(nox_raw),
-            co2=co2_raw,
-        )
+    def set_ambient_pressure(self, pressure_hpa: int) -> None:
+        """Set the pressure for CO2 compensation, clamped to the supported 700-1200 hPa."""
+        low, high = _PRESSURE_RANGE_HPA
+        value = struct.pack(">H", max(low, min(high, pressure_hpa)))
+        self._write(_CMD_SET_AMBIENT_PRESSURE, value + bytes([_crc8(value)]))
 
     def close(self) -> None:
         try:
-            if self._started:
-                self.stop_measurement()
+            self._write(_CMD_STOP_MEASUREMENT)
         finally:
             self._bus.close()
+
+    def _write(self, command: int, payload: bytes = b"", delay_s: float = _COMMAND_DELAY_S) -> None:
+        self._bus.i2c_rdwr(i2c_msg.write(_ADDRESS, struct.pack(">H", command) + payload))
+        time.sleep(delay_s)
+
+    def _query(self, command: int, n_words: int) -> bytes:
+        self._write(command)
+        response = i2c_msg.read(_ADDRESS, n_words * 3)
+        self._bus.i2c_rdwr(response)
+        return _strip_crc(bytes(response))

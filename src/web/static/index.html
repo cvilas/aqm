@@ -182,7 +182,9 @@ const TILE_DEFS = [
   { key: "temperature", label: "Temperature", unit: "°C"    },
   { key: "humidity",    label: "Humidity",    unit: "%RH"   },
   { key: "voc_index",   label: "VOC Index",   unit: ""      },
-  { key: "nox_index",   label: "NOx Index",   unit: ""      },  { key: "pressure_hpa", label: "Ref Pressure", unit: "hPa", ref: true },];
+  { key: "nox_index",   label: "NOx Index",   unit: ""      },
+  { key: "pressure_hpa", label: "Ref Pressure", unit: "hPa", ref: true },
+];
 
 // ---------------------------------------------------------------------------
 // Chart definitions (each may combine multiple keys onto one chart)
@@ -229,7 +231,6 @@ TILE_DEFS.forEach(({ key, label, unit }) => {
 
 // Build chart instances
 const chartInstances = {};
-const chartDatasets = {};   // key → dataset ref
 
 CHART_DEFS.forEach(({ title, keys }) => {
   const card = document.createElement("div");
@@ -247,10 +248,6 @@ CHART_DEFS.forEach(({ title, keys }) => {
     pointRadius: 0,
     tension: 0.3,
   }));
-
-  datasets.forEach((ds, i) => {
-    chartDatasets[`${title}__${keys[i]}`] = ds;
-  });
 
   const chart = new Chart(canvas, {
     type: "line",
@@ -287,7 +284,7 @@ CHART_DEFS.forEach(({ title, keys }) => {
     },
   });
 
-  chartInstances[title] = { chart, keys };
+  chartInstances[title] = chart;
 });
 
 // ---------------------------------------------------------------------------
@@ -331,37 +328,32 @@ function updateTiles(frame) {
     }
   });
 
-  if (frame.ups && frame.ups.percent !== undefined) {
-    document.getElementById("battery").textContent =
-      `BAT ${frame.ups.percent.toFixed(0)}%`;
-  }
+  document.getElementById("battery").textContent =
+    frame.ups ? `BAT ${frame.ups.percent.toFixed(0)}%` : "BAT –";
 }
 
 /** Append one frame's values to every chart dataset (no render). */
 function pushToCharts(frame) {
   const ts = formatTS(frame.ts);
   CHART_DEFS.forEach(({ title, keys }) => {
-    const { chart } = chartInstances[title];
-    chart.data.labels.push(ts);
-    keys.forEach(k => {
-      const ds = chartDatasets[`${title}__${k}`];
-      if (ds) ds.data.push(frame[k] !== undefined ? frame[k] : null);
-    });
+    const { labels, datasets } = chartInstances[title].data;
+    labels.push(ts);
+    keys.forEach((k, i) => datasets[i].data.push(frame[k] ?? null));
   });
 }
 
-/** Trim every chart to MAX_POINTS and call update once per chart. */
+/** Trim every chart to MAX_POINTS, and render unless the page is hidden. */
 function trimAndRenderAll() {
-  CHART_DEFS.forEach(({ title }) => {
-    const { chart } = chartInstances[title];
+  Object.values(chartInstances).forEach(chart => {
     const excess = chart.data.labels.length - MAX_POINTS;
     if (excess > 0) {
       chart.data.labels.splice(0, excess);
       chart.data.datasets.forEach(ds => ds.data.splice(0, excess));
     }
-    chart.update("none");
+    if (!document.hidden) chart.update("none");
   });
 }
+document.addEventListener("visibilitychange", trimAndRenderAll);
 
 /** Handle a single live reading: update tiles + chart, then render. */
 function applyFrame(frame) {
@@ -371,11 +363,15 @@ function applyFrame(frame) {
 }
 
 /**
- * Bulk-load the history backlog without calling chart.update() on every
+ * Replace chart contents with the history backlog, without calling chart.update() on every
  * frame – that would freeze the browser for 3600 iterations.
  * Tiles are updated only for the last (most recent) frame.
  */
 function applyHistory(frames) {
+  Object.values(chartInstances).forEach(({ data }) => {
+    data.labels = [];
+    data.datasets.forEach(ds => { ds.data = []; });
+  });
   if (!frames.length) return;
   frames.forEach(pushToCharts);
   updateTiles(frames[frames.length - 1]);
@@ -388,9 +384,28 @@ function applyHistory(frames) {
 const dot        = document.getElementById("dot");
 const statusText = document.getElementById("status-text");
 
+// Frames arrive every second. A connection lost without a close (WiFi dropout,
+// power loss) raises no event, so silence for this long is treated as a loss.
+const SILENCE_TIMEOUT_MS = 15000;
+const RECONNECT_DELAY_MS = 3000;
+
 function connect() {
-  const wsUrl = `ws://${location.host}/ws`;
-  const ws    = new WebSocket(wsUrl);
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  let silenceTimer;
+
+  const restartSilenceTimer = () => {
+    clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(reconnect, SILENCE_TIMEOUT_MS);
+  };
+
+  const reconnect = () => {
+    clearTimeout(silenceTimer);
+    ws.onopen = ws.onmessage = ws.onclose = null;
+    ws.close();
+    dot.classList.remove("live");
+    statusText.textContent = "Reconnecting…";
+    setTimeout(connect, RECONNECT_DELAY_MS);
+  };
 
   ws.onopen = () => {
     dot.classList.add("live");
@@ -398,9 +413,8 @@ function connect() {
   };
 
   ws.onmessage = evt => {
-    let msg;
-    try { msg = JSON.parse(evt.data); } catch { return; }
-
+    restartSilenceTimer();
+    const msg = JSON.parse(evt.data);
     if (msg.type === "history") {
       applyHistory(msg.data);
     } else if (msg.type === "reading") {
@@ -408,13 +422,8 @@ function connect() {
     }
   };
 
-  ws.onclose = () => {
-    dot.classList.remove("live");
-    statusText.textContent = "Reconnecting…";
-    setTimeout(connect, 3000);
-  };
-
-  ws.onerror = () => ws.close();
+  ws.onclose = reconnect;
+  restartSilenceTimer();
 }
 
 connect();

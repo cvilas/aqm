@@ -18,6 +18,10 @@ ExecStart=/home/vilas/projects/aqm/.venv/bin/python3 -m src.main \
 Restart=on-failure
 RestartSec=10
 
+# Restart if the application stops reporting, once per sample, that it is healthy.
+WatchdogSec=60
+NotifyAccess=main
+
 # Give the process up to 30 s to shut down gracefully before killing it.
 TimeoutStopSec=30
 
