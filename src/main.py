@@ -4,7 +4,7 @@ Air quality monitor: reads the sensors at 1 Hz and serves a live web dashboard.
 Failure modes and recovery:
   - Sensor error or silence: values go blank, and the sensor is restarted every
     _SENSOR_TIMEOUT_S until it recovers.
-  - Pressure fetch error: the last known pressure stays in use.
+  - Pressure fetch error: the last known pressure stays in use, and the fetch is retried.
   - Anything unexpected: the process exits, or stops notifying the systemd
     watchdog, and systemd restarts it (see aqm.service).
 """
@@ -29,7 +29,9 @@ logger = logging.getLogger("aqm")
 
 _SAMPLE_INTERVAL_S = 1
 _SENSOR_TIMEOUT_S = 10
-_PRESSURE_INTERVAL_S = 15 * 60
+# Pressure drifts by a few hPa an hour at most, and each alters CO2 by about 0.1%
+_PRESSURE_INTERVAL_S = 60 * 60
+_PRESSURE_RETRY_INTERVAL_S = 5 * 60
 _DEFAULT_PRESSURE_HPA = 1013  # SEN66 power-on default
 
 
@@ -117,9 +119,11 @@ async def _pressure_loop(monitor: Monitor, location: tuple[float, float]) -> Non
         try:
             monitor.pressure_hpa = await fetch_surface_pressure(*location)
             logger.info("Ambient pressure: %d hPa", monitor.pressure_hpa)
+            interval = _PRESSURE_INTERVAL_S
         except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError) as exc:
             logger.warning("Pressure fetch failed, keeping %d hPa: %r", monitor.pressure_hpa, exc)
-        await asyncio.sleep(_PRESSURE_INTERVAL_S)
+            interval = _PRESSURE_RETRY_INTERVAL_S
+        await asyncio.sleep(interval)
 
 
 async def _run(
